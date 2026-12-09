@@ -5,7 +5,8 @@ import type {
 } from "./types"
 import { Plugin } from "@opencode/plugin"
 import type { FallbackPluginConfig } from "./types"
-import createServerHooks from "./v1"
+import { createFallbackRuntime } from "./v1"
+import { createReconnect } from "./reconnect"
 import { logInfo } from "./logger"
 
 function normalizeV2Event(event: { type: string; data?: unknown }) {
@@ -52,6 +53,9 @@ function normalizeV2Event(event: { type: string; data?: unknown }) {
 	if (event.type === "session.compaction.ended") {
 		return { type: "session.compacted", properties: data }
 	}
+	if (event.type === "session.deleted" && data?.sessionID) {
+		return { type: event.type, properties: { info: { id: data.sessionID } } }
+	}
 	return { type: event.type, properties: data }
 }
 
@@ -94,7 +98,26 @@ function claimResume(sessionID: string, model: string): boolean {
 	return true
 }
 
-function createV2Adapter(ctx: Plugin.Context): PluginContext {
+function createResume(ctx: Plugin.Context) {
+	return async (
+		sessionID: Parameters<Plugin.Context["session"]["get"]>[0]["sessionID"],
+		model?: Parameters<Plugin.Context["session"]["switchModel"]>[0]["model"],
+		agent?: string,
+		signal?: AbortSignal,
+		dispatched?: () => void,
+	) => {
+		const options = signal ? { signal } : undefined
+		if (model) await ctx.session.switchModel({ sessionID, model }, options)
+		signal?.throwIfAborted()
+		if (agent) await ctx.session.switchAgent({ sessionID, agent }, options)
+		signal?.throwIfAborted()
+		dispatched?.()
+		// Resume existing context; queued input may be newer than its last user message.
+		await ctx.session.synthetic({ sessionID, text: "", delivery: "steer" }, options)
+	}
+}
+
+function createV2Adapter(ctx: Plugin.Context, resume: ReturnType<typeof createResume>): PluginContext {
 	const directory = ctx.location.directory
 	const session = {
 		get: async ({ path }: any) => ({ data: await ctx.session.get({ sessionID: path.id }) }),
@@ -108,17 +131,7 @@ function createV2Adapter(ctx: Plugin.Context): PluginContext {
 				logInfo("Skipping duplicate resume for session", { sessionID: path.id, model: target })
 				return
 			}
-			if (body.model) {
-				await ctx.session.switchModel({
-					sessionID: path.id,
-					model: { providerID: body.model.providerID, id: body.model.modelID },
-				})
-			}
-			if (body.agent) {
-				await ctx.session.switchAgent({ sessionID: path.id, agent: body.agent })
-			}
-			// Resume existing context; queued input may be newer than its last user message.
-			await ctx.session.synthetic({ sessionID: path.id, text: "", delivery: "steer" })
+			await resume(path.id, body.model && { providerID: body.model.providerID, id: body.model.modelID }, body.agent)
 		},
 		summarize: async ({ path, body }: any) => {
 			if (body?.providerID && body?.modelID) {
@@ -141,11 +154,14 @@ function createV2Adapter(ctx: Plugin.Context): PluginContext {
 }
 
 async function setupV2(ctx: Plugin.Context) {
-	const adapter = createV2Adapter(ctx)
-	const hooks = await createServerHooks(adapter, ctx.options as Partial<FallbackPluginConfig>)
+	const resume = createResume(ctx)
+	const adapter = createV2Adapter(ctx, resume)
+	const { hooks, getConfig, dispose } = createFallbackRuntime(adapter, ctx.options as Partial<FallbackPluginConfig>)
+	let agents: Record<string, unknown> = {}
+	const reconnect = createReconnect(ctx, getConfig(), () => agents, resume)
 
 	await ctx.agent.transform((editor) => {
-		const agents: Record<string, unknown> = {}
+		agents = {}
 		for (const agent of editor.list()) {
 			agents[String(agent.id)] = {
 				...agent,
@@ -159,7 +175,9 @@ async function setupV2(ctx: Plugin.Context) {
 	})
 
 	await ctx.session.hook("prompt", async (event) => {
+		const finishPrompt = reconnect.beginPrompt(event)
 		const session = await ctx.session.get({ sessionID: event.sessionID }).catch(() => undefined)
+		if (finishPrompt(session)) return
 		const model = session?.model
 		const output: ChatMessageOutput = {
 			message: {
@@ -183,6 +201,14 @@ async function setupV2(ctx: Plugin.Context) {
 			})
 		}
 	})
+	await ctx.session.hook("retry", reconnect.onRetry)
+	await ctx.command?.transform((editor) => {
+		editor.add({
+			name: "reconnect-stop",
+			description: "Stop automatic reconnect for this session",
+			execute: async ({ sessionID }) => reconnect.cancel(sessionID),
+		})
+	})
 
 	await ctx.tool.hook("execute.after", async (event: any) => {
 		if (event.status !== "completed") return
@@ -204,6 +230,8 @@ async function setupV2(ctx: Plugin.Context) {
 	void (async () => {
 		try {
 			for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
+				if (controller.signal.aborted) break
+				if (reconnect.handleEvent(event)) continue
 				await hooks.event?.({ event: normalizeV2Event(event as any) })
 			}
 		} catch (error) {
@@ -211,7 +239,11 @@ async function setupV2(ctx: Plugin.Context) {
 		}
 	})()
 
-	return () => controller.abort()
+	return () => {
+		controller.abort()
+		reconnect.dispose()
+		dispose()
+	}
 }
 
 export default Plugin.define({

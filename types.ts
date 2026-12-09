@@ -14,6 +14,8 @@ export interface FallbackPluginConfig {
 	timeout_seconds?: number
 	notify_on_fallback?: boolean
 	fallback_models?: string | string[]
+	reconnect_interval_seconds?: number
+	reconnect_strategy?: "primary" | "chain"
 }
 
 export interface FallbackState {

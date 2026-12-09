@@ -46,6 +46,13 @@ function loadPluginConfig(directory: string): Partial<FallbackPluginConfig> {
 
 export default async function createServerHooks(
 	ctx: PluginContext,
+	configOverrides?: Partial<FallbackPluginConfig>,
+) {
+	return createFallbackRuntime(ctx, configOverrides).hooks
+}
+
+export function createFallbackRuntime(
+	ctx: PluginContext,
 	configOverrides?: Partial<FallbackPluginConfig>
 ) {
 	let agentConfigs: Record<string, unknown> | undefined
@@ -87,6 +94,14 @@ export default async function createServerHooks(
 				configOverrides?.fallback_models ??
 				fileConfig.fallback_models ??
 				DEFAULT_CONFIG.fallback_models,
+			reconnect_interval_seconds:
+				configOverrides?.reconnect_interval_seconds ??
+				fileConfig.reconnect_interval_seconds ??
+				DEFAULT_CONFIG.reconnect_interval_seconds,
+			reconnect_strategy:
+				configOverrides?.reconnect_strategy ??
+				fileConfig.reconnect_strategy ??
+				DEFAULT_CONFIG.reconnect_strategy,
 		}
 
 		return mergedConfig
@@ -127,7 +142,7 @@ export default async function createServerHooks(
 
 	logInfo(`Plugin initialized (${globalFallbackModels.length} global fallback model(s) configured)`)
 
-	return {
+	const hooks = {
 		name: PLUGIN_NAME,
 
 		config: (opencodeConfig: Record<string, unknown>) => {
@@ -234,5 +249,11 @@ export default async function createServerHooks(
 		) => {
 			await chatMessageHandler(input, output)
 		},
+	}
+
+	return {
+		hooks,
+		getConfig,
+		dispose: () => clearInterval(cleanupInterval),
 	}
 }

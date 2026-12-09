@@ -1,6 +1,7 @@
 import type { FallbackPluginConfig } from "./types"
 
 export const PLUGIN_NAME = "opencode-fallback"
+export const RECONNECT_AGENT = "reconnect"
 
 export const DEFAULT_CONFIG: Required<FallbackPluginConfig> = {
 	enabled: true,
@@ -11,6 +12,8 @@ export const DEFAULT_CONFIG: Required<FallbackPluginConfig> = {
 	timeout_seconds: 30,
 	notify_on_fallback: true,
 	fallback_models: [],
+	reconnect_interval_seconds: 60,
+	reconnect_strategy: "primary",
 }
 
 export const RETRYABLE_ERROR_PATTERNS = [

@@ -157,6 +157,36 @@ Config file locations (first match wins):
 
 ---
 
+## Reconnect mode (OpenCode V2)
+
+Add a visible primary agent to `opencode.jsonc`, then select `reconnect` in the agent picker (Tab):
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "agents": {
+    "reconnect": {
+      "mode": "primary",
+      "description": "Keep retrying the selected model after a retryable failure"
+    }
+  }
+}
+```
+
+Select the model you want to retry in the session. OpenCode V2 stores the selected model separately from the agent. The default strategy retries only that model, with a 60-second wait between rounds. To try the entire backup chain in order before waiting and starting the next round, use `.opencode/opencode-fallback.jsonc`:
+
+```jsonc
+{
+  "reconnect_strategy": "chain",
+  "reconnect_interval_seconds": 60,
+  "fallback_models": ["openai/gpt-5.4", "google/gemini-2.5-pro"]
+}
+```
+
+Set `reconnect_strategy` to `primary` (or omit it) to retry only the primary model. Set `reconnect_interval_seconds` to `0` to disable reconnect. A successful response ends the loop. Sending a new message supersedes a pending reconnect. Select Build and send your next message to return to ordinary bounded fallback. Selecting another agent alone does not cancel the previous message's retry. Reconnect rounds are recorded in the plugin log.
+
+To cancel while waiting for the next round, use `/reconnect-stop`. Esc interrupts active execution; an idle session may not emit an interrupt event.
+
 ## How It Works
 
 ```

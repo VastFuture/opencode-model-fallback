@@ -47,6 +47,16 @@ try {
 	if (typeof v1 !== "function") {
 		throw new Error("Packed V1 compatibility export is not a server hook factory")
 	}
+
+	const rpc = await import(resolve("opencode-runtime-fallback/rpc"))
+	if (rpc.Reconnect?.id !== "opencode-model-fallback.reconnect") {
+		throw new Error("Packed RPC export does not expose the reconnect contract")
+	}
+
+	const tui = (await import(resolve("opencode-runtime-fallback/tui"))).default
+	if (tui?.id !== "opencode-model-fallback.tui" || typeof tui?.setup !== "function") {
+		throw new Error("Packed TUI export is not an OpenCode TUI plugin definition")
+	}
 } finally {
 	await rm(directory, { recursive: true, force: true })
 }

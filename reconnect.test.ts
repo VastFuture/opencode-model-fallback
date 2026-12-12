@@ -4,6 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import plugin from "./index"
 import type { FallbackPluginConfig } from "./types"
+import { getReconnectState } from "./rpc"
 
 async function withSession(options: Record<string, unknown>, run: (session: {
 	prompt: (agent?: string) => Promise<void>
@@ -14,10 +15,12 @@ async function withSession(options: Record<string, unknown>, run: (session: {
 	interrupt: ReturnType<typeof mock>
 	models: string[]
 	synthetic: ReturnType<typeof mock>
-	cleanup: () => void
+	cleanup: () => Promise<void>
 	command: (name: string, currentSession?: boolean) => Promise<void>
 	beforeSwitch: (callback: () => Promise<void>) => void
-}) => Promise<void>, instanceCount = 1) {
+	statuses: Array<Record<string, unknown>>
+	status: () => unknown
+}) => Promise<void>, instanceCount = 1, rpcErrors: { register?: Error; dispose?: Error } = {}) {
 	const directory = await mkdtemp(join(tmpdir(), "fallback-reconnect-"))
 	await mkdir(join(directory, ".opencode"))
 	await writeFile(join(directory, ".opencode/opencode-fallback.json"), JSON.stringify({
@@ -34,6 +37,7 @@ async function withSession(options: Record<string, unknown>, run: (session: {
 	let switchBarrier: (() => Promise<void>) | undefined
 	type Event = { type: string; data: Record<string, unknown>; durable?: { seq: number }; done: () => void }
 	const publish: Array<(event: Omit<Event, "done">) => Promise<void>> = []
+	const statuses: Array<Record<string, unknown>> = []
 	const error = (status: number) => ({ type: "api_error", message: "Provider returned an error", status })
 	async function setup() {
 	const hooks = new Map<string, (event: any) => Promise<void>>()
@@ -70,14 +74,22 @@ async function withSession(options: Record<string, unknown>, run: (session: {
 				await new Promise<void>((resolve) => { wake = resolve })
 			}
 		} },
-	} as any) as () => void
+		rpc: { register: async (_definition: unknown, _handlers: unknown) => {
+			if (rpcErrors.register) throw rpcErrors.register
+			return {
+				dispose: async () => { if (rpcErrors.dispose) throw rpcErrors.dispose },
+				events: { emit: async (_name: string, data: Record<string, unknown>) => { statuses.push(data) } },
+			}
+		} },
+	} as any) as () => Promise<void>
 	}
-	const cleanups = await Promise.all(Array.from({ length: instanceCount }, setup))
-	const cleanup = () => { for (const dispose of cleanups) dispose() }
+	const cleanups: Array<() => Promise<void>> = []
+	const cleanup = async () => { await Promise.all(cleanups.splice(0).map((dispose) => dispose())) }
 	const event = async (type: string, data: Record<string, unknown> = {}, seq?: number) => {
 		await Promise.all(publish.map((send) => send({ type, data: { sessionID, ...data }, ...(seq === undefined ? {} : { durable: { seq } }) })))
 	}
 	try {
+		cleanups.push(...await Promise.all(Array.from({ length: instanceCount }, setup)))
 		await run({
 			prompt: async (nextAgent = "reconnect") => {
 				agent = nextAgent
@@ -100,13 +112,81 @@ async function withSession(options: Record<string, unknown>, run: (session: {
 				expect(execute).toBeDefined()
 				await execute!({ sessionID: currentSession ? sessionID : "ses_other" })
 			},
-			beforeSwitch: (callback) => { switchBarrier = callback },
+			beforeSwitch: (callback) => { switchBarrier = callback }, statuses,
+			status: () => getReconnectState(sessionID, directory),
 		})
 	} finally {
-		cleanup()
-		await rm(directory, { recursive: true, force: true })
+		try { await cleanup() }
+		finally { await rm(directory, { recursive: true, force: true }) }
 	}
 }
+
+test("V2 reconnect publishes ACP-visible status events and clears its snapshot after recovery", async () => {
+	await withSession({ reconnect_interval_seconds: 0.025 }, async ({ prompt, fail, event, statuses }) => {
+		await prompt()
+		await fail()
+		expect(statuses).toHaveLength(1)
+		expect(statuses[0]).toMatchObject({ state: "waiting", model: "test/primary", round: 1 })
+		await Bun.sleep(35)
+		expect(statuses[1]).toMatchObject({ state: "attempting", model: "test/primary", round: 1 })
+		await event("session.execution.succeeded")
+		expect(statuses.at(-1)).toMatchObject({ state: "recovered" })
+		expect(statuses.every((status) => Object.values(status).every((value) => value !== undefined))).toBe(true)
+	})
+})
+
+for (const terminal of ["recovered", "stopped"] as const) {
+	test(`V2 chain ${terminal} at round zero clears its snapshot and reports the backup model`, async () => {
+		await withSession({ reconnect_strategy: "chain", reconnect_interval_seconds: 0.05 }, async ({ prompt, fail, event, command, statuses, status, models }) => {
+			await prompt()
+			await fail()
+			await Bun.sleep(20)
+			expect(models).toEqual(["backup"])
+			expect(status()).toMatchObject({ state: "attempting", model: "test/backup", round: 0 })
+			if (terminal === "recovered") await event("session.execution.succeeded")
+			else await command("reconnect-stop")
+			expect(status()).toBeUndefined()
+			expect(statuses.at(-1)).toMatchObject({ state: terminal, model: "test/backup", round: 0 })
+			expect(statuses.every((status) => Object.values(status).every((value) => value !== undefined))).toBe(true)
+		})
+	})
+}
+
+test("V2 RPC registration failure leaves reconnect and ordinary fallback working", async () => {
+	await withSession({ reconnect_interval_seconds: 0.025 }, async ({ prompt, fail, models, event, statuses }) => {
+		await prompt()
+		await fail()
+		await Bun.sleep(35)
+		expect(models).toEqual(["primary"])
+		await event("session.execution.succeeded")
+		expect(statuses).toEqual([])
+		await prompt("build")
+		await event("session.retry.scheduled", { at: Date.now() + 60_000, error: { status: 429, message: "Rate limited" } })
+		expect(models).toEqual(["primary", "backup"])
+	}, 1, { register: new Error("RPC registration failed") })
+})
+
+test("V2 RPC disposal failure still cancels reconnect and publishes its terminal status", async () => {
+	await withSession({ reconnect_interval_seconds: 0.05 }, async ({ prompt, fail, cleanup, status, statuses, models }) => {
+		await prompt()
+		await fail()
+		expect(status()).toMatchObject({ state: "waiting" })
+		await expect(cleanup()).rejects.toThrow("RPC disposal failed")
+		expect(status()).toBeUndefined()
+		expect(statuses.at(-1)).toMatchObject({ state: "stopped" })
+		await Bun.sleep(85)
+		expect(models).toEqual([])
+	}, 1, { dispose: new Error("RPC disposal failed") })
+})
+
+test("V2 session deletion is handled only by the owning plugin instance", async () => {
+	await withSession({ reconnect_interval_seconds: 0.05 }, async ({ prompt, fail, event, statuses }) => {
+		await prompt()
+		await fail()
+		await event("session.deleted")
+		expect(statuses.filter((status) => status.state === "stopped")).toHaveLength(1)
+	}, 2)
+})
 
 test("V2 reconnect resumes each failure once across plugin instances", async () => {
 	await withSession({ reconnect_interval_seconds: 0.025 }, async ({ prompt, fail, models, command }) => {
@@ -175,7 +255,7 @@ for (const stop of ["session.execution.succeeded", "session.execution.interrupte
 			await prompt()
 			await fail()
 			if (stop === "new-prompt") await prompt("build")
-			else if (stop === "cleanup") cleanup()
+			else if (stop === "cleanup") await cleanup()
 			else await event(stop, { reason: "user" })
 			await Bun.sleep(85)
 			expect(models).toEqual([])

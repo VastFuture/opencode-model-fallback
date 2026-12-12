@@ -15,6 +15,16 @@
       "types": "./dist/v1.d.ts",
       "import": "./dist/v1.js",
       "default": "./dist/v1.js"
+    },
+    "./rpc": {
+      "types": "./dist/rpc.d.ts",
+      "import": "./dist/rpc.js",
+      "default": "./dist/rpc.js"
+    },
+    "./tui": {
+      "types": "./dist/tui.d.ts",
+      "import": "./dist/tui.js",
+      "default": "./dist/tui.js"
     }
   },
   "files": [
@@ -61,6 +71,7 @@
   },
   "dependencies": {
     "@opencode/plugin": "2.2.5",
-    "jsonc-parser": "^3.3.1"
+    "jsonc-parser": "^3.3.1",
+    "solid-js": "1.9.17"
   }
 }

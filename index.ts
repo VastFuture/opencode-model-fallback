@@ -7,7 +7,8 @@ import { Plugin } from "@opencode/plugin"
 import type { FallbackPluginConfig } from "./types"
 import { createFallbackRuntime } from "./v1"
 import { createReconnect } from "./reconnect"
-import { logInfo } from "./logger"
+import { logError, logInfo } from "./logger"
+import { getReconnectState, publishReconnectStatus, Reconnect } from "./rpc"
 
 function normalizeV2Event(event: { type: string; data?: unknown }) {
 	const data = event.data as Record<string, unknown> | undefined
@@ -158,7 +159,23 @@ async function setupV2(ctx: Plugin.Context) {
 	const adapter = createV2Adapter(ctx, resume)
 	const { hooks, getConfig, dispose } = createFallbackRuntime(adapter, ctx.options as Partial<FallbackPluginConfig>)
 	let agents: Record<string, unknown> = {}
-	const reconnect = createReconnect(ctx, getConfig(), () => agents, resume)
+	const rpcRegistration = ctx.rpc?.register ? await ctx.rpc.register(Reconnect, {
+		status: async (input) => {
+			const { sessionID } = input as { sessionID: string }
+			const state = getReconnectState(sessionID, ctx.location.directory)
+			return state ? { active: true, ...state } : { active: false }
+		},
+	}).catch((error) => {
+		logError("Reconnect status notifications unavailable: RPC registration failed", { error: String(error) })
+		return undefined
+	}) : undefined
+	if (!ctx.rpc?.register) logError("Reconnect status notifications unavailable: RPC registration is not supported")
+	const reconnect = createReconnect(ctx, getConfig(), () => agents, resume, (status) => {
+		publishReconnectStatus(status, (name, data) => {
+			if (!rpcRegistration) return
+			void rpcRegistration.events.emit(name, data as any).catch((error) => logInfo("Reconnect status event failed", { error: String(error) }))
+		}, ctx.location.directory)
+	})
 
 	await ctx.agent.transform((editor) => {
 		agents = {}
@@ -239,10 +256,14 @@ async function setupV2(ctx: Plugin.Context) {
 		}
 	})()
 
-	return () => {
+	return async () => {
 		controller.abort()
-		reconnect.dispose()
-		dispose()
+		try {
+			reconnect.dispose()
+			await rpcRegistration?.dispose()
+		} finally {
+			dispose()
+		}
 	}
 }
 

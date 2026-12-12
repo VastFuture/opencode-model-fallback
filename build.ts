@@ -1,12 +1,12 @@
 export {}
 
 const result = await Bun.build({
-	entrypoints: ["./index.ts", "./v1.ts"],
+	entrypoints: ["./index.ts", "./v1.ts", "./rpc.ts", "./tui.ts"],
 	outdir: "./dist",
 	target: "bun",
 	format: "esm",
 	splitting: true,
-	external: ["@opencode/plugin", "@opencode-ai/plugin", "@opencode-ai/sdk"],
+	external: ["@opencode/plugin", "@opencode-ai/plugin", "@opencode-ai/sdk", "solid-js"],
 })
 if (!result.success) {
 	console.error(result.logs)

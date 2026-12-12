@@ -187,6 +187,10 @@ Set `reconnect_strategy` to `primary` (or omit it) to retry only the primary mod
 
 To cancel while waiting for the next round, use `/reconnect-stop`. Esc interrupts active execution; an idle session may not emit an interrupt event.
 
+The native TUI shows short-lived notifications for waiting, attempting, recovered, and stopped states through this package's `./tui` entrypoint. These are UI-only toasts, not chat messages or model context. Install the whole package directory to load both server and TUI parts. ACP integrations can use the [reconnect status RPC contract](docs/acp-reconnect-status.md); third-party ACP clients must implement their own display adapter.
+
+Known host limitation: OpenCode 2.5.1's previous six-scenario reconnect check passed five scenarios and failed Build takeover when the agent had no explicit model. This notification change does not fix that fallback defect; it must not be treated as a full reconnect-mode acceptance.
+
 ## How It Works
 
 ```
@@ -226,10 +230,10 @@ See [HOW_IT_WORKS.md](HOW_IT_WORKS.md) for a deep-dive into the plugin architect
 
 ```bash
 bun install        # install deps
-bun test           # run 393 tests
+bun test           # run tests
 bun run build      # compile to dist/
 bun run typecheck  # type-check without emitting
-bun run test:package # build, pack, install, and import both entrypoints
+bun run test:package # build, pack, install, and import server, V1, RPC, and TUI exports
 ```
 
 ---

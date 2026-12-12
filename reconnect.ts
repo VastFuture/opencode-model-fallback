@@ -12,12 +12,22 @@ type SessionID = Session["id"]
 type PromptEvent = Parameters<Parameters<Context["session"]["hook"]>[1]>[0] & { messageID: string }
 type Event = ReturnType<Context["event"]["subscribe"]> extends AsyncIterable<infer T> ? T : never
 type Resume = (sessionID: SessionID, model: Model, agent: string, signal: AbortSignal, dispatched: () => void) => Promise<void>
+export type ReconnectStatus = {
+	sessionID: string
+	state: "waiting" | "attempting" | "recovered" | "stopped"
+	model?: string
+	round?: number
+	delayMs?: number
+	nextRetryAt?: number
+	reason?: string
+}
 
 const SESSION_TTL_MS = 30 * 60 * 1000
 const MAX_TIMER_MS = 2_147_483_647
 const modelKey = (model: Model) => `${model.providerID}/${model.id}`
 
 interface Turn {
+	sessionID: SessionID
 	owner: symbol
 	messageID: string
 	controller: AbortController
@@ -28,20 +38,22 @@ interface Turn {
 	index: number
 	round: number
 	firstToken: boolean
+	reconnecting: boolean
 	timer?: ReturnType<typeof setTimeout>
 	selfInterrupt: boolean
 	sequence?: number
 }
 
 // Multiple plugin instances can subscribe to the same session in one process.
-const turns = new Map<SessionID, Turn>()
-const pendingPrompts = new Map<SessionID, { owner: symbol; messageID: string }>()
+const turns = new Map<string, Turn>()
+const pendingPrompts = new Map<string, { owner: symbol; messageID: string }>()
 
 export function createReconnect(
 	ctx: Context,
 	config: Required<FallbackPluginConfig>,
 	getAgents: () => Record<string, unknown>,
 	resume: Resume,
+	onStatus?: (status: ReconnectStatus) => void,
 ) {
 	const intervalMs = config.reconnect_interval_seconds === 0 ? 0
 		: Number.isFinite(config.reconnect_interval_seconds) && config.reconnect_interval_seconds > 0
@@ -50,40 +62,48 @@ export function createReconnect(
 	const enabled = config.enabled && intervalMs > 0
 	const owner = Symbol()
 	let disposed = false
+	const locationDirectory = ctx.location.directory
+	const key = (sessionID: SessionID) => JSON.stringify([locationDirectory, sessionID])
 
 	function clearTimer(turn: Turn) {
 		clearTimeout(turn.timer)
 		turn.timer = undefined
 	}
 
-	function stop(turn: Turn) {
+	function stop(sessionID: SessionID, turn: Turn, state: "recovered" | "stopped" = "stopped", reason?: string) {
+		const active = turn.phase !== "stopped"
 		clearTimer(turn)
 		turn.phase = "stopped"
 		turn.controller.abort()
+		if (active && sessionID && turn.reconnecting) {
+			const model = turn.index >= 0 ? turn.backups[turn.index] : turn.primary
+			onStatus?.({ sessionID, state, ...(model ? { model: modelKey(model) } : {}), round: turn.round, ...(reason === undefined ? {} : { reason }) })
+		}
 	}
 
 	function beginPrompt({ sessionID, messageID }: Pick<PromptEvent, "sessionID" | "messageID">) {
 		if (!enabled || disposed) return () => false
-		const old = turns.get(sessionID)
-		if (old?.messageID === messageID || pendingPrompts.get(sessionID)?.messageID === messageID) {
+		const sessionKey = key(sessionID)
+		const old = turns.get(sessionKey)
+		if (old?.messageID === messageID || pendingPrompts.get(sessionKey)?.messageID === messageID) {
 			return () => true
 		}
-		if (old) stop(old)
+		if (old) stop(sessionID, old)
 		const admission = { owner, messageID }
-		pendingPrompts.set(sessionID, admission)
+		pendingPrompts.set(sessionKey, admission)
 		return (session?: Session): boolean => {
 			// A newer prompt, deletion or cleanup may have occurred during session.get.
-			if (pendingPrompts.get(sessionID) !== admission) return true
-			pendingPrompts.delete(sessionID)
-			turns.delete(sessionID)
+			if (pendingPrompts.get(sessionKey) !== admission) return true
+			pendingPrompts.delete(sessionKey)
+			turns.delete(sessionKey)
 			if (session?.agent !== RECONNECT_AGENT) return false
 			const turn: Turn = {
-				owner, messageID,
+				sessionID, owner, messageID,
 				controller: new AbortController(), lastAccess: Date.now(), phase: "running",
-				backups: [], index: -1, round: 0, firstToken: false, selfInterrupt: false,
+				backups: [], index: -1, round: 0, firstToken: false, reconnecting: false, selfInterrupt: false,
 			}
 			if (session.model) setPrimary(turn, session.model)
-			turns.set(sessionID, turn)
+			turns.set(sessionKey, turn)
 			return true
 		}
 	}
@@ -126,26 +146,29 @@ export function createReconnect(
 		if (turn.phase !== "running") return
 		clearTimer(turn)
 		if (!turn.primary) {
-			stop(turn)
+			stop(sessionID, turn)
 			logError("Reconnect has no primary model", { sessionID, source })
 			return
 		}
 		turn.phase = "waiting"
+		turn.reconnecting = true
 		const next = turn.index + 1
 		const isBackup = next < turn.backups.length
 		turn.index = isBackup ? next : -1
 		const model = isBackup ? turn.backups[next] : turn.primary
 		const delayMs = isBackup ? 0 : intervalMs
 		if (!isBackup) turn.round++
+		onStatus?.({ sessionID, state: "waiting", model: modelKey(model), round: turn.round, delayMs, nextRetryAt: Date.now() + delayMs })
 		logInfo("Reconnect retry scheduled", { sessionID, source, model: modelKey(model), delayMs, round: turn.round })
 		const interrupted = shouldInterrupt ? interrupt(sessionID, turn) : undefined
 		turn.timer = setTimeout(async () => {
 			turn.timer = undefined
 			const canResume = await interrupted
 			if (turn.controller.signal.aborted) return
-			if (canResume === false) { stop(turn); return }
+			if (canResume === false) { stop(sessionID, turn); return }
 			turn.phase = "dispatching"
 			turn.lastAccess = Date.now()
+			onStatus?.({ sessionID, state: "attempting", model: modelKey(model), round: turn.round })
 			try {
 				await resume(sessionID, model, RECONNECT_AGENT, turn.controller.signal, () => {
 					turn.phase = "running"
@@ -155,7 +178,7 @@ export function createReconnect(
 				if (turn.controller.signal.aborted) return
 				logError("Reconnect resume failed", { sessionID, error: String(error) })
 				if (turn.timer) return
-				if (!retryable(error)) { stop(turn); return }
+				if (!retryable(error)) { stop(sessionID, turn); return }
 				turn.phase = "running"
 				onFailure(sessionID, turn, "resume")
 			}
@@ -173,11 +196,14 @@ export function createReconnect(
 		const data = event.data
 		if (!data || !("sessionID" in data) || typeof data.sessionID !== "string") return false
 		const sessionID = data.sessionID as SessionID
-		const turn = turns.get(sessionID)
+		const sessionKey = key(sessionID)
+		const turn = turns.get(sessionKey)
 		if (event.type === "session.deleted") {
-			pendingPrompts.delete(sessionID)
-			if (turn) stop(turn)
-			turns.delete(sessionID)
+			const pending = pendingPrompts.get(sessionKey)
+			if (pending?.owner === owner) pendingPrompts.delete(sessionKey)
+			if (!turn || turn.owner !== owner) return true
+			stop(sessionID, turn)
+			turns.delete(sessionKey)
 			return false
 		}
 		if (!turn) return false
@@ -191,10 +217,10 @@ export function createReconnect(
 		switch (event.type) {
 			case "session.execution.interrupted":
 				if (event.data.reason === "user" && turn.selfInterrupt) turn.selfInterrupt = false
-				else stop(turn)
+				else stop(sessionID, turn)
 				break
 			case "session.execution.succeeded":
-				stop(turn)
+				stop(sessionID, turn, turn.reconnecting ? "recovered" : "stopped")
 				break
 			case "session.execution.started":
 				turn.selfInterrupt = false
@@ -208,7 +234,7 @@ export function createReconnect(
 			case "session.retry.scheduled":
 				if (turn.phase !== "running") break
 				if (retryable(event.data.error)) onFailure(sessionID, turn, event.type, event.type === "session.retry.scheduled")
-				else if (event.type === "session.execution.failed") stop(turn)
+				else if (event.type === "session.execution.failed") stop(sessionID, turn)
 				break
 			case "session.text.delta":
 			case "session.text.ended":
@@ -228,22 +254,22 @@ export function createReconnect(
 	function dispose() {
 		disposed = true
 		clearInterval(cleanup)
-		for (const [sessionID, turn] of turns) {
+		for (const [sessionKey, turn] of turns) {
 			if (turn.owner !== owner) continue
-			stop(turn)
-			turns.delete(sessionID)
+			stop(turn.sessionID, turn)
+			turns.delete(sessionKey)
 		}
-		for (const [sessionID, admission] of pendingPrompts) {
-			if (admission.owner === owner) pendingPrompts.delete(sessionID)
+		for (const [sessionKey, admission] of pendingPrompts) {
+			if (admission.owner === owner) pendingPrompts.delete(sessionKey)
 		}
 	}
 
 	const cleanup = setInterval(() => {
 		const cutoff = Date.now() - SESSION_TTL_MS
-		for (const [sessionID, turn] of turns) {
+		for (const [sessionKey, turn] of turns) {
 			if (turn.owner !== owner || turn.lastAccess >= cutoff) continue
-			stop(turn)
-			turns.delete(sessionID)
+			stop(turn.sessionID, turn)
+			turns.delete(sessionKey)
 		}
 	}, 5 * 60 * 1000)
 	cleanup.unref()
@@ -253,15 +279,17 @@ export function createReconnect(
 		handleEvent,
 		dispose,
 		cancel: (sessionID: SessionID) => {
-			pendingPrompts.delete(sessionID)
-			const turn = turns.get(sessionID)
+			const sessionKey = key(sessionID)
+			const pending = pendingPrompts.get(sessionKey)
+			if (pending?.owner === owner) pendingPrompts.delete(sessionKey)
+			const turn = turns.get(sessionKey)
 			if (!turn || turn.phase === "stopped") return
-			stop(turn)
+			stop(sessionID, turn)
 			logInfo("Reconnect stopped by user", { sessionID })
 		},
 		onRetry: (event: Parameters<Parameters<Context["session"]["hook"]>[1]>[0]) => {
 			if (!("decision" in event)) return
-			const turn = turns.get(event.sessionID)
+			const turn = turns.get(key(event.sessionID))
 			if (turn?.owner !== owner || turn.phase !== "running" || !retryable(event.error)) return
 			setPrimary(turn, event.model)
 			event.decision = { retry: false }
